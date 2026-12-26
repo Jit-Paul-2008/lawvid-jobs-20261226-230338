@@ -1,0 +1,77 @@
+# Pushed by scripts/cloud-job.sh into a per-film PUBLIC jobs repo (free Actions minutes), deleted at the film's end.
+# Small jobs: half-size check STILLS and whisper TRANSCRIPTION. Everything readable is encrypted with
+# JOB_KEY (repo secret): release "assets" (public/ files, re-uploaded only when they change), release "pkg-<id>"
+# (code bundle or narration WAVs), and every result before it is uploaded as an artifact.
+name: job
+run-name: job ${{ inputs.id }}
+on:
+  workflow_dispatch:
+    inputs:
+      kind: { description: stills | transcribe, required: true, type: string }
+      id: { description: Job id (release pkg-<id>), required: true, type: string }
+      groups: { description: 'JSON list: stills → "comp|frame,frame,..."; transcribe → wav file names', required: true, type: string }
+      model: { description: whisper model, required: false, type: string, default: "medium.en" }
+      node: { description: Node major version, required: false, type: string, default: "22" }
+permissions:
+  contents: read
+  actions: read
+jobs:
+  work:
+    name: ${{ inputs.kind }} ${{ strategy.job-index }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(inputs.groups) }}
+    env:
+      GROUP: ${{ matrix.group }}
+      IDX: ${{ strategy.job-index }}
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ inputs.node }}" }
+      - name: Fetch + decrypt
+        env: { GH_TOKEN: "${{ github.token }}", JOB_KEY: "${{ secrets.JOB_KEY }}" }
+        run: |
+          mkdir -p w dl
+          gh release download "pkg-${{ inputs.id }}" -R "$GITHUB_REPOSITORY" -D dl/pkg
+          cat dl/pkg/part-* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:JOB_KEY | tar -x -C w
+          if [ "${{ inputs.kind }}" = stills ]; then
+            gh release download assets -R "$GITHUB_REPOSITORY" -D dl/assets
+            mkdir -p w/build/public
+            cat dl/assets/part-* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:JOB_KEY | tar -x -C w/build/public
+          fi
+          rm -rf dl
+      - name: Stills
+        if: inputs.kind == 'stills'
+        working-directory: w
+        run: |
+          npm ci --no-audit --no-fund --loglevel=error
+          npx remotion browser ensure
+          mkdir -p res
+          node stills-runner.mjs build "${GROUP%%|*}" res "${GROUP#*|}"
+      - name: Transcribe
+        if: inputs.kind == 'transcribe'
+        working-directory: w
+        run: |
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null; }
+          W="$HOME/.local/share/whisper.cpp"
+          git clone -q --depth 1 https://github.com/ggml-org/whisper.cpp "$W"
+          (cd "$W" && cmake -B build -DCMAKE_BUILD_TYPE=Release >/dev/null && cmake --build build -j4 --config Release --target whisper-cli >/dev/null)
+          (cd "$W" && sh models/download-ggml-model.sh "${{ inputs.model }}" >/dev/null)
+          mkdir -p res
+          export WHISPER_PROMPT="$(cat vocab.txt 2>/dev/null | tr '\n' ' ')"
+          node transcribe.mjs "wav/$GROUP" "res/${GROUP%.wav}.transcript.json" "${{ inputs.model }}"
+      - name: Encrypt result
+        env: { JOB_KEY: "${{ secrets.JOB_KEY }}" }
+        run: |
+          mkdir up
+          tar -C w/res -cf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:JOB_KEY -out "up/res-$IDX.tar.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: res-${{ inputs.id }}-${{ strategy.job-index }}
+          path: up/
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
